@@ -301,6 +301,41 @@ Or visit the [documentation](https://concollmic.github.io/docs.html).
 
 ---
 
+## Instrumenting Large Projects
+
+LLM-based instrumentation has the flexibility of supporting arbitrary languages. However, it can be slow, costly, sometimes brittle on large codebases.
+To ease this process, ConcoLLMic supports a deterministic, AST-based instrumenter using tree-sitter for several common languages, namely C/C++/Java/Python. 
+The tree-sitter instrumenter can be invoked with flag `--instrumenter ts`.
+For more technical details, see its [readme](app/instrumenters/README.md).
+
+<details>
+<summary><b>Example: instrumenting django</b></summary>
+
+<br>
+
+Here we show an example of instrumenting `django` with tree-sitter.
+
+First, clone the repository
+```bash
+git clone https://github.com/django/django.git
+```
+
+To instrument with tree-sitter, run
+```bash
+python3 ACE.py instrument \
+  --src_dir ./django \
+  --out_dir ./django_instr \
+  --exclude_dirs tests,js_tests \
+  --instr_languages python \
+  --instrumenter ts
+```
+
+After the intrumentation, the concolic execution step could be run exactly as before with `run`. 
+
+</details>
+
+---
+
 ## Running Large-Scale Experiments
 
 To reproduce the paper's evaluation results or run ConcoLLMic on real-world benchmarks, see the [experiments/README.md](experiments/README.md).

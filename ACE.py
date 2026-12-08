@@ -141,11 +141,12 @@ def setup_model():
     set_model("claude-sonnet-4-5-20250929")
 
 
-def initialize_settings(log_dir: str = LOG_DIR):
+def initialize_settings(log_dir: str = LOG_DIR, skip_model_setup: bool = False):
     """Initialize settings"""
 
     # Setup model
-    setup_model()
+    if not skip_model_setup:
+        setup_model()
 
     # Setup logging
     log_file_path = setup_logging(log_dir)
@@ -197,7 +198,7 @@ def main():
     args = parse_arguments()
 
     if args.command == "instrument":
-        initialize_settings()
+        initialize_settings(skip_model_setup=(args.instrumenter == "ts"))
 
         # Perform instrumentation phase
         instrument_code(
@@ -207,6 +208,7 @@ def main():
             exclude_dirs=args.exclude_dirs,
             parallel_num=args.parallel_num,
             chunk_size=args.chunk_size,
+            instrumenter=args.instrumenter,
         )
 
     elif args.command == "run":
