@@ -12,11 +12,21 @@ C_QUERIES = '''
 (if_statement
     consequence: (_) @if-body
     alternative: (else_clause (_) @else-body)?
-    (#not-eq? @else-body "if_statement")
 )
 (case_statement) @case
 (for_statement body: (_) @for-body)
 (while_statement body: (_) @while-body)
+(do_statement body: (_) @do-body)
+'''
+
+RUST_QUERIES = '''
+(function_item body: (block) @function-body)
+(if_expression consequence: (block) @if-body)
+(if_expression alternative: (else_clause (block) @else-body))
+(for_expression body: (block) @for-body)
+(while_expression body: (block) @while-body)
+(loop_expression body: (block) @loop-body)
+(match_arm value: (_) @match-arm)
 '''
 
 PYTHON_QUERIES = '''
@@ -39,20 +49,32 @@ LANGUAGES = {
         "language": get_language("c"),
         "function_query": "(function_definition) @f",
         "block_queries": C_QUERIES,
-        "head_query": "(preproc_include) @inc",
+        "head_query": "(translation_unit (preproc_include) @inc)",
         "print_statement": r'fprintf(stderr, "[{relpath}] enter {func_name} {bb_id}\n");',
         "commented_print_statement": r'// fprintf(stderr, "[{relpath}] exit {func_name} {bb_id}\n");',
         "header": "#include <stdio.h>",
+        "header_pattern": rb"#\s*include\s*<stdio\.h>",
     },
     "cpp": {
         "extensions": [".cpp", ".cc", ".cxx"],
         "language": get_language("cpp"),
         "function_query": "(function_definition) @f",
-        "head_query": "(preproc_include) @inc",
+        "head_query": "(translation_unit (preproc_include) @inc)",
         "block_queries": C_QUERIES,
         "print_statement": r'fprintf(stderr, "[{relpath}] enter {func_name} {bb_id}\n");',
         "commented_print_statement": r'// fprintf(stderr, "[{relpath}] exit {func_name} {bb_id}\n");',
         "header": "#include <stdio.h>",
+        "header_pattern": rb"#\s*include\s*<(stdio\.h|cstdio)>",
+    },
+    "rust": {
+        "extensions": [".rs"],
+        "language": get_language("rust"),
+        "function_query": "(function_item) @f",
+        "block_queries": RUST_QUERIES,
+        "head_query": None,
+        "print_statement": 'eprintln!("[{relpath}] enter {func_name} {bb_id}");',
+        "commented_print_statement": '// eprintln!("[{relpath}] exit {func_name} {bb_id}");',
+        "header": None,
     },
     "java": {
         "extensions": [".java"],
@@ -176,53 +198,65 @@ class BasicBlock:
         
         edits = []
 
-        if node_type == 'compound_statement':
-            # C-style { ... } block
+        if node_type == 'compound_statement' or (node_type == 'block' and self.lang != 'python'):
+            # Braced { ... } block (C, C++, Java, Rust)
             # Logic: Insert AFTER the opening '{' and BEFORE the closing '}'
-            
-            # Find indentation of the closing brace to make it look nice
-            # (Simple heuristic based on text analysis)
             lines = self.text.split('\n')
             indent = ""
             if len(lines) > 1:
                 last_line = lines[-1]
                 indent = last_line[:len(last_line) - len(last_line.lstrip())]
-            # Edit 1: Enter statement
-            # offset is start_byte + 1 to skip the '{'
+
+            inner_after_open = self.text[1:]
+            enter_suffix = "" if inner_after_open.startswith(('\n', '\r')) else f"\n{indent}\t"
             edits.append(Edit(
-                offset=self.node.start_byte + 1, 
-                text=f"\n{indent}\t{enter_stmt}",
+                offset=self.node.start_byte + 1,
+                text=f"\n{indent}\t{enter_stmt}{enter_suffix}",
                 priority=1 # Lower priority (inner) processed first in desc sort, so appears last
             ))
-            # Edit 2: Exit statement
-            # offset is end_byte - 1 to go before the '}'
+
+            inner_before_close = self.text[:-1]
+            has_own_closing_line = len(lines) > 1 and lines[-1].strip() == '}'
+            exit_prefix = "" if inner_before_close.endswith(('\n', '\r')) or has_own_closing_line else "\n"
             edits.append(Edit(
-                offset=self.node.end_byte - 1, 
-                text=f"{indent}\t{exit_stmt}\n{indent}",
-                priority=0 
+                offset=self.node.end_byte - 1,
+                text=f"{exit_prefix}{indent}\t{exit_stmt}\n{indent}",
+                priority=0
             ))
 
         elif node_type == 'case_statement':
-            # C-style case statement
-            # Logic: Insert AFTER the case line and BEFORE the end of the case block
-            lines = self.text.split('\n')
-            indent = ""
-            if len(lines) > 1:
-                second_line = lines[1]
-                if second_line.strip() == 'break;': # fall-through case block, skip
-                    return edits
-                indent = second_line[:len(second_line) - len(second_line.lstrip())]
-            else:  # empty case block, skip
+            # C/C++ case or default statement
+            colon = next((c for c in self.node.children if c.type == ':'), None)
+            if colon is None:
                 return edits
-            # Edit 1: Enter statement
+            body_nodes = [
+                c for c in self.node.children
+                if c.start_byte >= colon.end_byte and c.is_named and c.type != 'comment'
+            ]
+            # Skip empty/fall-through cases or break-only cases
+            if not body_nodes:
+                return edits
+            if len(body_nodes) == 1 and body_nodes[0].type == 'break_statement':
+                return edits
+
+            lines = self.text.split('\n')
+            indent = "\t"
+            if len(lines) > 1:
+                for line in lines[1:]:
+                    if line.strip():
+                        indent = line[:len(line) - len(line.lstrip())]
+                        break
+
+            after_colon_offset = colon.end_byte - self.node.start_byte
+            after_colon = self.text[after_colon_offset:]
+            enter_suffix = "" if after_colon.startswith(('\n', '\r')) else f"\n{indent}"
             edits.append(Edit(
-                offset=self.node.start_byte + len(lines[0]) + 1, 
-                text=f"{indent}{enter_stmt}\n",
+                offset=colon.end_byte,
+                text=f"\n{indent}{enter_stmt}{enter_suffix}",
                 priority=1
             ))
-            # Edit 2: Exit statement
             edits.append(Edit(
-                offset=self.node.end_byte, 
+                offset=self.node.end_byte,
                 text=f"\n{indent}{exit_stmt}",
                 priority=0
             ))
@@ -301,13 +335,16 @@ class TreeSitterInstrumenter:
         'cpp': {
             
         },
+        'rust': {
+
+        },
     }
     
     def __init__(self, src_dir, out_dir, exclude_dirs=None, instr_languages=None):
         self.src_dir = os.path.abspath(src_dir)
         self.out_dir = os.path.abspath(out_dir)
         self.exclude_dirs = [os.path.abspath(d) for d in (exclude_dirs or [])]
-        self.instr_languages = instr_languages or ["c", "cpp", "java"]
+        self.instr_languages = instr_languages or ["c", "cpp", "java", "rust"]
         self.language_configs = {lang: LANGUAGES[lang] for lang in self.instr_languages if lang in LANGUAGES}
         self.parsers = {}
         for lang, config in self.language_configs.items():
@@ -338,7 +375,12 @@ class TreeSitterInstrumenter:
 
     def extract_function_name(self, node: Node) -> Optional[str]:
         """Extract function name from function definition node"""
-        if node.type in ['function_definition', 'method_definition']:
+        if node.type in ('function_item', 'method_declaration', 'constructor_declaration'):
+            name_node = node.child_by_field_name('name')
+            if name_node is not None:
+                text = name_node.text
+                return text.decode() if isinstance(text, bytes) else text
+        if node.type in ('function_definition', 'method_definition', 'function_item'):
             # Navigate to declarator or identifier
             for child in node.children:
                 if child.type.endswith('declarator'):
@@ -352,10 +394,33 @@ class TreeSitterInstrumenter:
         """Traverse up to find the enclosing function definition node"""
         current = node
         while current:
-            if current.type in ('function_definition', 'method_declaration', 'constructor_declaration'):
+            if current.type in ('function_definition', 'function_item', 'method_declaration', 'constructor_declaration'):
                 return current
             current = current.parent
         return None
+
+    def _is_empty_block(self, node: Node, lang: str) -> bool:
+        """Check if a braced block has no executable statements/expressions."""
+        if node.type == 'compound_statement' or (node.type == 'block' and lang != 'python'):
+            return not any(
+                c.is_named and c.type not in ('comment', 'line_comment', 'block_comment')
+                for c in node.children
+            )
+        return False
+
+    def _is_in_rust_const_context(self, node: Node, func_node: Optional[Node]) -> bool:
+        """Check if a Rust node is inside a const fn, const item, static item, or const block."""
+        if func_node is not None and func_node.type == 'function_item':
+            for child in func_node.children:
+                if child.type == 'function_modifiers':
+                    if any(mod.type == 'const' for mod in child.children):
+                        return True
+        current = node
+        while current:
+            if current.type in ('const_item', 'static_item', 'const_block'):
+                return True
+            current = current.parent
+        return False
     
     def should_skip_function(self, func_name: str, lang: str) -> bool:
         """
@@ -374,7 +439,7 @@ class TreeSitterInstrumenter:
         return False
 
     def instrument_file(self, lang, filepath):
-        relpath = os.path.relpath(filepath, self.out_dir)
+        relpath = os.path.relpath(filepath, self.out_dir).replace("\\", "/")
         with open(filepath, "rb") as f: content = f.read()
 
         parser = self.parsers[lang]
@@ -384,32 +449,55 @@ class TreeSitterInstrumenter:
         block_q: Query = config["language"].query(config["block_queries"])
         block_captures = block_q.captures(tree.root_node)
         func_bb_counter = defaultdict(int)
-        bbs = []
+        seen_spans = set()
         all_edits = []
         for node, bb_type in block_captures:
+            span = (node.start_byte, node.end_byte)
+            if span in seen_spans:
+                continue
+
+            if node.type in ('if_statement', 'comment', 'line_comment', 'block_comment'):
+                continue
+
+            if self._is_empty_block(node, lang):
+                continue
+
             func_node = self.get_function_node(node)
+            if lang == 'rust' and self._is_in_rust_const_context(node, func_node):
+                continue
+
             func_name = self.extract_function_name(func_node) if func_node else "global"
             
             # Skip instrumentation for filtered functions
             if self.should_skip_function(func_name, lang):
                 continue
-            
-            func_bb_counter[func_name] += 1
-            bb_id = func_bb_counter[func_name]
-            if node.type != 'if_statement':  # ignore redundant else-if structure
-                bb = BasicBlock(node, content, bb_id, bb_type, func_name, relpath, lang)
-                all_edits.extend(bb.insertions)
 
-        # get last include/import statement
-        head_q: Query = config["language"].query(config["head_query"])
-        head_captures = head_q.captures(tree.root_node)
-        header = config.get("header", "")
-        if header:
-            if head_captures:
-                last_include = head_captures[-1][0]
-                all_edits.append(Edit(last_include.end_byte, "\n" + header, priority=10))
-            else:
-                all_edits.append(Edit(0, header + "\n", priority=10))
+            next_bb_id = func_bb_counter[func_name] + 1
+            bb = BasicBlock(node, content, next_bb_id, bb_type, func_name, relpath, lang)
+            edits = bb.insertions
+            if not edits:
+                continue
+
+            seen_spans.add(span)
+            func_bb_counter[func_name] = next_bb_id
+            all_edits.extend(edits)
+
+        # Insert header/import only when edits were actually made and header isn't already present
+        header = config.get("header")
+        head_query = config.get("head_query")
+        header_pattern = config.get("header_pattern")
+        if all_edits and header:
+            already_has_header = bool(header_pattern and re.search(header_pattern, content))
+            if not already_has_header:
+                head_captures = []
+                if head_query:
+                    head_q: Query = config["language"].query(head_query)
+                    head_captures = head_q.captures(tree.root_node)
+                if head_captures:
+                    last_include = head_captures[-1][0]
+                    all_edits.append(Edit(last_include.end_byte, "\n" + header, priority=10))
+                else:
+                    all_edits.append(Edit(0, header + "\n", priority=10))
 
         # Sort Edits
         # Key to nesting: Sort by Offset Descending.

@@ -6,6 +6,7 @@ import atexit
 import concurrent.futures
 import datetime
 import os
+import shutil
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -230,7 +231,7 @@ def _is_already_instrumented(file_path):
 
 def _copy_file(src, dst):
     """Copy a file"""
-    os.system(f"cp {src} {dst}")
+    shutil.copy2(src, dst)
 
 
 def _prepare_instrumentation_summary(
@@ -654,6 +655,7 @@ def _instrument_code_llm(
         "__pycache__",
         "venv",
         ".idea",
+        "target",
     ]
     for common_dir in common_dirs_to_exclude:
         if common_dir not in exclude_dirs_list:
@@ -951,7 +953,7 @@ def _instrument_code_ts(
 
         exclude_dirs_list = [os.path.normpath(d.strip()) for d in exclude_dirs.split(',')]
 
-    common_dirs_to_exclude = [".git", ".github", ".vscode", "node_modules", "__pycache__", "venv", ".idea"]
+    common_dirs_to_exclude = [".git", ".github", ".vscode", "node_modules", "__pycache__", "venv", ".idea", "target"]
 
     for common_dir in common_dirs_to_exclude:
 
@@ -1188,7 +1190,7 @@ def setup_instrument_parser(subparsers):
     instrument_parser.add_argument(
         "--instr_languages",
         type=str,
-        help="comma-separated list of languages to instrument (e.g. 'python,java,c,cpp')",
+        help="comma-separated list of languages to instrument (e.g. 'python,java,c,cpp,rust')",
         required=True,
     )
     instrument_parser.add_argument(
