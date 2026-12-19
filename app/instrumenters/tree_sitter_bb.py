@@ -136,7 +136,9 @@ class BasicBlock:
     def __init__(self, node: Node, content: bytes, bb_id: int, bb_type: str, 
                  func_name: str, file_name: str, lang: str):
         self.node = node
-        self.text = content[node.start_byte:node.end_byte].decode()
+        # latin-1: never fails, keeps byte offsets
+        self.text = content[node.start_byte:node.end_byte].decode('latin-1')
+        self.next_byte = content[node.end_byte:node.end_byte + 1]
         self.bb_id = bb_id
         self.bb_type = bb_type
         self.func_name = func_name
@@ -257,7 +259,8 @@ class BasicBlock:
             ))
             edits.append(Edit(
                 offset=self.node.end_byte,
-                text=f"\n{indent}{exit_stmt}",
+                # keep same-line code out of the comment
+                text=f"\n{indent}{exit_stmt}" + ("" if self.next_byte in (b"\n", b"\r") else "\n"),
                 priority=0
             ))
 
@@ -381,6 +384,10 @@ class TreeSitterInstrumenter:
                 text = name_node.text
                 return text.decode() if isinstance(text, bytes) else text
         if node.type in ('function_definition', 'method_definition', 'function_item'):
+            # the return type may also be an identifier
+            declarator = node.child_by_field_name('declarator')
+            if declarator is not None and declarator.type.endswith('declarator'):
+                return self._get_declarator_name(declarator)
             # Navigate to declarator or identifier
             for child in node.children:
                 if child.type.endswith('declarator'):
@@ -438,6 +445,20 @@ class TreeSitterInstrumenter:
         
         return False
 
+    @staticmethod
+    def _in_macro_line(content: bytes, offset: int) -> bool:
+        """True if offset is inside a multi-line preprocessor directive."""
+        continued = re.compile(rb"\\[ \t]*\r?$")
+        start = content.rfind(b"\n", 0, offset) + 1
+        end = content.find(b"\n", offset)
+        in_chain = bool(continued.search(content[start:end if end >= 0 else len(content)]))
+        while start > 0:
+            prev = content.rfind(b"\n", 0, start - 1) + 1
+            if not continued.search(content[prev:start - 1]):
+                break
+            start, in_chain = prev, True
+        return in_chain and re.match(rb"[ \t]*#", content[start:start + 64]) is not None
+
     def instrument_file(self, lang, filepath):
         relpath = os.path.relpath(filepath, self.out_dir).replace("\\", "/")
         with open(filepath, "rb") as f: content = f.read()
@@ -456,7 +477,15 @@ class TreeSitterInstrumenter:
             if span in seen_spans:
                 continue
 
+            # MISSING node from a parse error
+            if node.start_byte == node.end_byte:
+                continue
+
             if node.type in ('if_statement', 'comment', 'line_comment', 'block_comment'):
+                continue
+
+            # macro body tree-sitter parsed as code
+            if lang in ('c', 'cpp') and any(self._in_macro_line(content, n.start_byte) for n in (node, node.parent) if n):
                 continue
 
             if self._is_empty_block(node, lang):
@@ -487,15 +516,18 @@ class TreeSitterInstrumenter:
         head_query = config.get("head_query")
         header_pattern = config.get("header_pattern")
         if all_edits and header:
-            already_has_header = bool(header_pattern and re.search(header_pattern, content))
+            head_captures = []
+            if head_query:
+                head_q: Query = config["language"].query(head_query)
+                head_captures = head_q.captures(tree.root_node)
+            # only top-level includes before the first trace count
+            first_edit = min(e.offset for e in all_edits)
+            head_captures = [(n, c) for n, c in head_captures if n.end_byte <= first_edit]
+            already_has_header = bool(header_pattern and any(re.search(header_pattern, n.text) for n, _ in head_captures))
             if not already_has_header:
-                head_captures = []
-                if head_query:
-                    head_q: Query = config["language"].query(head_query)
-                    head_captures = head_q.captures(tree.root_node)
                 if head_captures:
                     last_include = head_captures[-1][0]
-                    all_edits.append(Edit(last_include.end_byte, "\n" + header, priority=10))
+                    all_edits.append(Edit(last_include.end_byte, "\n" + header + "\n", priority=10))
                 else:
                     all_edits.append(Edit(0, header + "\n", priority=10))
 
